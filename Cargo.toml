@@ -1,0 +1,55 @@
+[package]
+name = "lemon-ledger"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[dependencies]
+ramp = {package = "ramp2", version = "3.0.4"}
+chk = {version = "2.0.0", git = "https://github.com/ramp-stack/chk", rev = "2da2ba12e6973c17ffa7d8e70dc218d342552fdf"}
+chrono = {version = "0.4.44", features = ["serde"]}
+serde = {version = "1", features = ["derive"]}
+include_dir = "0.7.4"
+
+[package.metadata.piston.ios]
+team = "RYYG6X8WK7"
+bundle_id = "org.ramp.lemonledger"
+minimum_os = "17.0"
+info_plist = "ios/Info.plist"
+build_number = "1"
+
+[package.metadata.piston.developer]
+team = "RYYG6X8WK7"
+identity = "023c8a09189d12e0755e224a9e8a6af15b21186758aef12e65b0231757dd3bdee0"
+
+[package.metadata.piston.notifications]
+enabled = false
+
+[lib]
+name="main"
+crate-type=["staticlib", "cdylib", "rlib"]
+
+[profile.dev.package.swash]
+opt-level = 3
+[profile.dev.package.skrifa]
+opt-level = 3
+[profile.dev.package.read-fonts]
+opt-level = 3
+[profile.dev.package.zeno]
+opt-level = 3
+[profile.dev.package.yazi]
+opt-level = 3
+[profile.dev.package.fontdue]
+opt-level = 3
+[profile.dev.package.ttf-parser]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
