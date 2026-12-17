@@ -2,7 +2,7 @@ use chk::profiles::Profile;
 use chk::{Bumper, Context, Display, Flow, ListItem, Offset, Page, PageType, Theme, Watch};
 use ramp::prism::air::{Instance, Name};
 
-use crate::{Entry, Ledger, Status};
+use crate::{Entry, Ledger, Status, VersionId};
 
 use super::{Dates, DetailScreen};
 
@@ -63,7 +63,8 @@ impl EntriesScreen {
         )])
     }
 
-    /// "Sale · $100.00" over its date and status. It opens the entry's detail page.
+    /// "Sale · $100.00" over its date and status, and "Not synced" while AIR hasn't stored
+    /// its current version. It opens the entry's detail page.
     pub fn row(ledger: &Instance<Ledger>, entry: &Entry) -> ListItem {
         let version = entry.current().record();
         let title = format!("{} · {}", version.kind.label(), version.amount.label());
@@ -71,8 +72,17 @@ impl EntriesScreen {
             true => "Edited, awaiting approval",
             false => entry.status().label(),
         };
-        let subtitle = format!("{} · {status}", Dates::label(version.date));
+        let subtitle = match Self::synced(ledger, version.version) {
+            true => format!("{} · {status}", Dates::label(version.date)),
+            false => format!("{} · {status} · Not synced", Dates::label(version.date)),
+        };
         let detail = DetailScreen::flow(ledger.clone(), entry.id());
         ListItem::plain(&title, &subtitle, None, Some(detail))
+    }
+
+    /// Whether AIR has stored `version`: its confirmed state holds it. Until then it's only
+    /// saved on this device and the other partners can't see it.
+    pub fn synced(ledger: &Instance<Ledger>, version: VersionId) -> bool {
+        ledger.confirmed().is_some_and(|confirmed| confirmed.holds(version))
     }
 }

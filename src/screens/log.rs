@@ -25,25 +25,21 @@ pub enum LogKind {
 pub struct LogScreen;
 
 impl LogScreen {
-    /// Part one: Amount, Date, Received by or Paid by, and Split. chk always selects the first
-    /// option, so the default comes first: the ledger's usual receiver for a sale, this user
-    /// for an expense.
+    /// Part one: Amount, Date, Paid by (expenses only) and Split. A sale is always received by
+    /// this user: only the partner who got the money logs it. chk always selects the first
+    /// option, so for an expense this user comes first.
     pub fn entry(ctx: &mut Context, theme: &Theme, ledger: Instance<Ledger>, kind: LogKind) -> Flow {
         let state = ledger.pending().clone();
         let (me, labels) = (ctx.air.me(), Labels::of_ledger(ctx, &state));
         let partners = state.partners();
         let first = match kind {
-            LogKind::Sale => state.sales_received_by(),
+            LogKind::Sale => me,
             LogKind::Expense if state.is_partner(me) => me,
             LogKind::Expense => state.creator(),
         };
         let people = [first].into_iter().chain(partners.iter().copied().filter(|p| *p != first))
             .collect::<Vec<_>>();
         let names = people.iter().map(|person| labels.you(*person)).collect::<Vec<_>>();
-        let who = match kind {
-            LogKind::Sale => "Received By",
-            LogKind::Expense => "Paid By",
-        };
         let default = state.default_split_on(Dates::today());
         let default = format!("The ledger's split, {} now", default.label(&partners));
         let splits = vec![
@@ -51,19 +47,24 @@ impl LogScreen {
             ("Equal", "The same share for every partner"),
             ("Custom", "A percentage for each partner"),
         ];
-        let items = vec![
-            Self::amount_step(),
-            Dates::step(),
-            FormItem::enumerator(who, names.iter().map(|name| (name.as_str(), "")).collect()),
-            FormItem::enumerator("Split", splits),
-        ];
+        let mut items = vec![Self::amount_step(), Dates::step()];
+        if let LogKind::Expense = kind {
+            let options = names.iter().map(|name| (name.as_str(), "")).collect();
+            items.push(FormItem::enumerator("Paid By", options));
+        }
+        items.push(FormItem::enumerator("Split", splits));
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
-            let [
-                State::Number(amount), State::Number(date), State::Enumerator(who),
-                State::Enumerator(split),
-            ] = states.as_slice() else { return FormComplete::None };
+            let (amount, date, who, split) = match states.as_slice() {
+                [State::Number(amount), State::Number(date), State::Enumerator(split)] => {
+                    (amount, date, people.first().copied(), split)
+                }
+                [
+                    State::Number(amount), State::Number(date), State::Enumerator(who),
+                    State::Enumerator(split),
+                ] => (amount, date, people.get(*who).copied(), split),
+                _ => return FormComplete::None,
+            };
             let (amount, date) = (Amount::parse(amount), Dates::entry_date(date));
-            let who = people.get(*who).copied();
             let split = SplitChoice::options().get(*split).copied();
             let (Some(amount), Some(date), Some(who), Some(split)) = (amount, date, who, split)
             else { return FormComplete::None };
@@ -149,7 +150,10 @@ impl LogScreen {
         // The options each choice step shows, current first, kept for reading the answers.
         let (people, pairs, splits) = match current.kind {
             EntryKind::Sale { received_by: who } | EntryKind::Expense { paid_by: who } => {
-                let mut people = partners.clone();
+                let mut people = match current.kind {
+                    EntryKind::Sale { .. } => vec![who],
+                    _ => partners.clone(),
+                };
                 people.sort_by_key(|person| *person != who);
                 let names = people.iter().map(|person| labels.you(*person)).collect::<Vec<_>>();
                 let title = match current.kind {
@@ -260,16 +264,18 @@ impl LogScreen {
     }
 
     /// Part two of Log sale or Log expense: a share for each partner but the last if the
-    /// split is Custom (the last gets the rest), Note, and Cut sent now for a sale; then Review,
-    /// with each partner's dollar share, and Success.
+    /// split is Custom (the last gets the rest, or pays it on an expense), Note, and Cut sent
+    /// now for a sale this user received, since the receiver signs the payouts (spec 9); then
+    /// Review, with each partner's dollar share, and Success.
     fn details(theme: &Theme, draft: Draft) -> Form {
         let (asked, rest) = draft.asked();
+        let paying = matches!(draft.kind, EntryKind::Expense { .. });
         let mut items = match rest {
-            Some(rest) => ShareSteps::items(&draft.labels, &asked, rest),
+            Some(rest) => ShareSteps::items(&draft.labels, &asked, rest, paying),
             None => vec![],
         };
         items.push(Self::note_step());
-        if let EntryKind::Sale { .. } = draft.kind {
+        if let EntryKind::Sale { received_by } = draft.kind && received_by == draft.labels.me() {
             items.push(FormItem::enumerator("Cut Sent Now?", vec![
                 ("Yes, cut sent now", "Also logs a payout to each partner for their share"),
                 ("Not yet", "The cut stays unpaid until a payout is logged"),
@@ -512,8 +518,8 @@ impl Draft {
         }
     }
 
-    /// The entry from part two's `states` (any custom shares, the note, and for a sale Cut
-    /// sent now), followed by a payout from the receiver to every other partner with a share
+    /// The entry from part two's `states` (any custom shares, the note, and Cut sent now when
+    /// part two asks it), followed by a payout from the receiver to every other partner with a share
     /// when Cut sent now is on. Each call makes new ids; only the submitted ones are stored.
     fn versions(&self, states: &[State]) -> Option<Vec<EntryVersion>> {
         let (asked, rest) = self.asked();

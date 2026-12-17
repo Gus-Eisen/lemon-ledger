@@ -24,8 +24,14 @@ mod home;
 pub use home::HomeScreen;
 mod log;
 pub use log::{LogKind, LogScreen};
+mod join;
+pub use join::JoinScreen;
+mod members;
+pub use members::MembersScreen;
 mod partners;
 pub use partners::PartnersScreen;
+mod profile;
+pub use profile::ProfileScreen;
 
 /// The names to show for people, read once per page build: review and success pages get no
 /// `Context` to look them up.
@@ -36,20 +42,20 @@ pub struct Labels {
 }
 
 impl Labels {
-    /// Each of `names` by their CHK profile's username if this device has one, else the
-    /// ledger's display name for them, else a short form of their AirName.
+    /// Each of `names` by the ledger's display name for them when one is set, else their CHK
+    /// profile's username if this device has one, else a short form of their AirName.
     pub fn new(ctx: &mut Context, names: &[Name], ledger: Option<&Ledger>) -> Labels {
         let me = ctx.air.me();
         let names = names.iter().map(|name| {
-            let profile = match *name == me {
-                true => Some(Profile::me(ctx)),
-                false => Profile::try_from_name(ctx, *name),
-            };
-            let username = profile.map(|profile| profile.pending().username.clone());
-            let display = || {
-                ledger.and_then(|ledger| ledger.display_name(*name)).map(str::to_string)
-            };
-            (*name, username.or_else(display).unwrap_or_else(|| Labels::short(*name)))
+            let display = ledger.and_then(|ledger| ledger.display_name(*name)).map(str::to_string);
+            let label = display.or_else(|| {
+                let profile = match *name == me {
+                    true => Some(Profile::me(ctx)),
+                    false => Profile::try_from_name(ctx, *name),
+                };
+                profile.map(|profile| profile.pending().username.clone())
+            });
+            (*name, label.unwrap_or_else(|| Labels::short(*name)))
         }).collect();
         Labels { me, names }
     }
@@ -137,6 +143,32 @@ impl Dates {
         })
     }
 
+    /// A partner's join date: blank is today; otherwise the earliest such date on or after
+    /// today, so joining never makes entries that are already approved wait again.
+    pub fn join_date(input: &str) -> Option<NaiveDate> {
+        let (input, today) = (input.trim(), Dates::today());
+        if input.is_empty() { return Some(today); }
+        [today.year(), today.year() + 1].into_iter()
+            .filter_map(|year| {
+                NaiveDate::parse_from_str(&format!("{input}-{year}"), "%d-%m-%Y").ok()
+            })
+            .find(|date| *date >= today)
+    }
+
+    /// The Joins On step of Add partner: blank means today.
+    pub fn join_step() -> FormItem {
+        FormItem::number("Joins On", NumberVariant::Date, |_ctx: &mut Context, input: String| {
+            match Dates::join_date(&input) {
+                Some(date) if input.is_empty() => {
+                    let date = Dates::label(date);
+                    FormValidState::ValidWithData(format!("Today, {date}. Or type a later date."))
+                }
+                Some(date) => FormValidState::ValidWithData(Dates::label(date)),
+                None => FormValidState::InvalidWithData("Not a valid date.".into()),
+            }
+        })
+    }
+
     /// "Wed 16 Dec 2026".
     pub fn label(date: NaiveDate) -> String { date.format("%a %-d %b %Y").to_string() }
 
@@ -149,22 +181,25 @@ impl Dates {
 }
 
 /// A percentage step for each partner in `asked`, with `rest` getting what's left: Create
-/// ledger's shares and a custom split use them.
+/// ledger's shares, Add partner's and a custom split use them.
 pub struct ShareSteps;
 
 impl ShareSteps {
     /// chk only shows each validator its own step, so the steps share their answers here to
-    /// say what's left for `rest`.
-    pub fn items(labels: &Labels, asked: &[Name], rest: Name) -> Vec<FormItem> {
+    /// say what's left for `rest`: "Partner A gets 20%." or, when `paying` (an expense's
+    /// shares), "Partner A pays 20%.".
+    pub fn items(labels: &Labels, asked: &[Name], rest: Name, paying: bool) -> Vec<FormItem> {
         let answers = Rc::new(RefCell::new(vec![0u16; asked.len()]));
-        let rest = match rest == labels.me() {
-            true => "You get".to_string(),
-            false => format!("{} gets", labels.name(rest)),
+        let rest = match (rest == labels.me(), paying) {
+            (true, false) => "You get".to_string(),
+            (true, true) => "You pay".to_string(),
+            (false, false) => format!("{} gets", labels.name(rest)),
+            (false, true) => format!("{} pays", labels.name(rest)),
         };
         asked.iter().enumerate().map(|(index, name)| {
             let title = match *name == labels.me() {
-                true => "Your Share".to_string(),
-                false => format!("{}'s Share", labels.name(*name)),
+                true => "Your Share (%)".to_string(),
+                false => format!("{}'s Share (%)", labels.name(*name)),
             };
             let (answers, rest) = (answers.clone(), rest.clone());
             let check = move |_ctx: &mut Context, input: String| {

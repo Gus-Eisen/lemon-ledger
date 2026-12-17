@@ -69,13 +69,13 @@ impl CreateScreen {
 
     /// A share for each of `others`, with this user getting the rest, then who usually
     /// receives sales (this user first), Review and Success. Creating picks the new ledger in
-    /// `prefs`. It isn't shared with anyone yet.
+    /// `prefs` and shares it with each other partner, which is their invitation.
     fn shares(ctx: &mut Context, theme: &Theme, mut prefs: Instance<Prefs>, name: String, others: Vec<Name>) -> Form {
         let me = ctx.air.me();
         let people = [me].into_iter().chain(others.iter().copied()).collect::<Vec<_>>();
         let labels = Labels::new(ctx, &people, None);
         let receivers = people.iter().map(|person| labels.you(*person)).collect::<Vec<_>>();
-        let mut items = ShareSteps::items(&labels, &others, me);
+        let mut items = ShareSteps::items(&labels, &others, me, false);
         items.push(FormItem::enumerator(
             "Who Usually Receives Sales?",
             receivers.iter().map(|receiver| (receiver.as_str(), "")).collect(),
@@ -108,8 +108,8 @@ impl CreateScreen {
                 vec![
                     Display::table("New ledger", rows, None),
                     Display::instructions(
-                        "Your partners can't see this ledger until sharing arrives in the next \
-                         update.",
+                        "Each partner gets an invitation to this ledger. They show as Invited \
+                         until they open it.",
                     ),
                 ]
             }
@@ -125,6 +125,10 @@ impl CreateScreen {
             if let Some((shares, receiver)) = read(states) {
                 let ledger = Ledger::create(ctx, name.clone(), shares, receiver);
                 prefs.send(PrefsMessage::SelectLedger { ledger: ledger.id() });
+                // AIR panics when an instance is shared with its own creator.
+                for other in others.iter().copied().filter(|other| *other != me) {
+                    ledger.share(other);
+                }
             }
             FormComplete::None
         }) as Box<dyn FormSubmit>;
@@ -134,8 +138,8 @@ impl CreateScreen {
     }
 
     /// Paste or scan someone's AirName. It makes them a profile on this device and selects
-    /// them in the search, as Coconut's People does.
-    fn new_contact(theme: &Theme, me: Name) -> Form {
+    /// them in the search, as Coconut's People does. Add partner uses it too.
+    pub fn new_contact(theme: &Theme, me: Name) -> Form {
         let submit = Box::new(|ctx: &mut Context, states: &Vec<State>| {
             let [State::Text(value)] = states.as_slice() else { return FormComplete::None };
             let Ok(name) = value.trim().parse::<Name>() else { return FormComplete::None };

@@ -5,10 +5,11 @@ use chk::{
 };
 use ramp::prism::air::Instance;
 
-use crate::{Amount, Balances, Entry, Ledger, Prefs, PrefsMessage, Status};
+use crate::{Amount, Balances, Entry, Ledger, Prefs, Status};
 
 use super::{
-    ApprovalsScreen, CreateScreen, EntriesScreen, Filter, Labels, LogKind, LogScreen, Nav,
+    ApprovalsScreen, CreateScreen, EntriesScreen, Filter, JoinScreen, Labels, LogKind, LogScreen,
+    Nav,
 };
 
 /// The Ledger tab: the ledger picked in `Prefs`, or Create ledger when there's none.
@@ -21,33 +22,40 @@ impl HomeScreen {
         let watch = (Watch::list::<Ledger>(), Watch::contract(prefs), Watch::list::<Profile>());
         Root::custom(Page::watching(
             watch,
-            |ctx: &mut Context, _theme: &Theme, (ledgers, prefs, _)| {
-                match prefs.pending().pick(&ledgers) {
-                    Some(ledger) => Self::home(ctx, ledger, &ledgers, prefs.clone()),
-                    None => Self::empty(prefs.clone()),
+            |ctx: &mut Context, theme: &Theme, (ledgers, prefs, _)| {
+                match prefs.pending().pick(ctx.air.me(), &ledgers) {
+                    Some(ledger) => Self::home(ctx, theme, ledger, &ledgers, prefs.clone()),
+                    None => Self::empty(ctx, &ledgers, prefs.clone()),
                 }
             },
         ))
     }
 
-    /// No ledger yet: Create ledger. Joining one arrives with sharing in step 2.
-    fn empty(prefs: Instance<Prefs>) -> PageType {
-        let create = move |ctx: &mut Context, theme: &Theme| {
-            CreateScreen::flow(ctx, theme, prefs.clone())
+    /// No ledger yet: Create ledger, or Join a ledger when one was shared with this user.
+    fn empty(ctx: &mut Context, ledgers: &[Instance<Ledger>], prefs: Instance<Prefs>) -> PageType {
+        let invites = JoinScreen::invites(ctx, ledgers);
+        let create = {
+            let prefs = prefs.clone();
+            move |ctx: &mut Context, theme: &Theme| CreateScreen::flow(ctx, theme, prefs.clone())
+        };
+        let join = move |ctx: &mut Context, theme: &Theme| {
+            JoinScreen::flow(ctx, theme, invites.clone(), prefs.clone())
         };
         let items = vec![
             Display::confirmation_message("No ledger yet"),
             Display::instructions(
-                "Create a ledger to log sales, expenses and payouts with your partners.",
+                "Create a ledger to log sales, expenses and payouts with your partners, or join \
+                 one a partner shared with you.",
             ),
         ];
         let create = Some(("Create Ledger".to_string(), Box::new(create) as Box<dyn FlowBuilder>));
-        PageType::root("Lemon Ledger", vec![], items, None, create, None)
+        let join = Some(("Join a Ledger".to_string(), Box::new(join) as Box<dyn FlowBuilder>));
+        PageType::root("Lemon Ledger", vec![], items, None, create, join)
     }
 
     /// Balances, the approval counts, recent entries and the other actions. Bumpers: Log sale
     /// and Log expense.
-    fn home(ctx: &mut Context, ledger: Instance<Ledger>, ledgers: &[Instance<Ledger>], prefs: Instance<Prefs>) -> PageType {
+    fn home(ctx: &mut Context, theme: &Theme, ledger: Instance<Ledger>, ledgers: &[Instance<Ledger>], prefs: Instance<Prefs>) -> PageType {
         let state = ledger.pending().clone();
         let (me, labels) = (ctx.air.me(), Labels::of_ledger(ctx, &state));
         let entries = Entry::all(&state);
@@ -85,9 +93,20 @@ impl HomeScreen {
             false => Display::list(Some("Recent entries"), recent, None),
         };
 
-        let actions = Self::actions(&ledger, ledgers, &prefs);
+        let invites = JoinScreen::invites(ctx, ledgers);
+        let invitations = (!invites.is_empty()).then(|| {
+            let count = match invites.len() {
+                1 => "1 waiting".to_string(),
+                count => format!("{count} waiting"),
+            };
+            let join = JoinScreen::flow(ctx, theme, invites.clone(), prefs.clone());
+            let row = ListItem::plain("Ledger invitations", &count, None, Some(join));
+            Display::list(None, vec![row], None)
+        });
+        let actions = Self::actions(ctx, &ledger, ledgers, &prefs);
         let items = [
             balance,
+            invitations.into_iter().collect(),
             vec![Display::list(Some("Approvals"), approvals, None), recent, actions],
         ].into_iter().flatten().collect();
         let log = |kind: LogKind| {
@@ -136,8 +155,8 @@ impl HomeScreen {
     }
 
     /// Log payout, All entries, New ledger, and Switch ledger when this user holds more than
-    /// one.
-    fn actions(ledger: &Instance<Ledger>, ledgers: &[Instance<Ledger>], prefs: &Instance<Prefs>) -> Display {
+    /// one ledger, counting invitations.
+    fn actions(ctx: &mut Context, ledger: &Instance<Ledger>, ledgers: &[Instance<Ledger>], prefs: &Instance<Prefs>) -> Display {
         let payout = {
             let ledger = ledger.clone();
             Action::custom(move |ctx: &mut Context, theme: &Theme| {
@@ -151,18 +170,21 @@ impl HomeScreen {
                 CreateScreen::flow(ctx, theme, prefs.clone()).build(ctx, theme)(ctx, theme)
             })
         };
-        let valid = ledgers.iter().filter(|other| other.pending().valid()).cloned()
-            .collect::<Vec<_>>();
-        let switch = (valid.len() > 1).then(|| {
+        let me = ctx.air.me();
+        let shown = ledgers.iter()
+            .filter(|other| other.pending().open_to(me) || other.pending().invites(me))
+            .cloned().collect::<Vec<_>>();
+        let switch = (shown.len() > 1).then(|| {
             let (ledger, prefs) = (ledger.clone(), prefs.clone());
             Action::custom(move |ctx: &mut Context, theme: &Theme| {
-                let form = Self::switch(theme, &ledger, valid.clone(), prefs.clone());
+                let form = Self::switch(ctx, theme, &ledger, shown.clone(), prefs.clone());
                 Flow::from_form(form).build(ctx, theme)(ctx, theme)
             })
         });
+        // The pinned icon set has no list icon; Forward reads as "see all" rather than search.
         let mut actions = vec![
             ActionItem::new(payout, "Log payout", Icons::Send),
-            ActionItem::new(all, "All entries", Icons::Search),
+            ActionItem::new(all, "All entries", Icons::Forward),
             ActionItem::new(create, "New ledger", Icons::Add),
         ];
         let switch = switch.map(|switch| ActionItem::new(switch, "Switch ledger", Icons::Wallet));
@@ -171,22 +193,27 @@ impl HomeScreen {
     }
 
     /// Picks which ledger the Ledger and Partners tabs show. chk always selects the first
-    /// option, so the one showing now comes first.
-    fn switch(theme: &Theme, current: &Instance<Ledger>, ledgers: Vec<Instance<Ledger>>, mut prefs: Instance<Prefs>) -> Form {
+    /// option, so the one showing now comes first. An invitation is marked as one, and picking
+    /// it joins it (`JoinScreen::join`).
+    fn switch(ctx: &mut Context, theme: &Theme, current: &Instance<Ledger>, ledgers: Vec<Instance<Ledger>>, prefs: Instance<Prefs>) -> Form {
+        let me = ctx.air.me();
         let mut ledgers = ledgers;
         ledgers.sort_by_key(|ledger| ledger.id() != current.id());
-        let ids = ledgers.iter().map(Instance::id).collect::<Vec<_>>();
         let options = ledgers.iter().map(|ledger| {
             let state = ledger.pending();
-            let partners = state.partners().len();
-            (state.name().to_string(), format!("{partners} partners"))
+            let partners = format!("{} partners", state.partners().len());
+            let about = match state.invites(me) {
+                true => format!("Invitation · {partners} · picking it joins"),
+                false => partners,
+            };
+            (state.name().to_string(), about)
         }).collect::<Vec<_>>();
-        let options = options.iter().map(|(name, partners)| (name.as_str(), partners.as_str()))
+        let options = options.iter().map(|(name, about)| (name.as_str(), about.as_str()))
             .collect();
         let submit = Box::new(move |_ctx: &mut Context, states: &Vec<State>| {
             let [State::Enumerator(index)] = states.as_slice() else { return Nav::back() };
-            if let Some(ledger) = ids.get(*index).copied() {
-                prefs.send(PrefsMessage::SelectLedger { ledger });
+            if let Some(ledger) = ledgers.get(*index) {
+                JoinScreen::join(ledger.clone(), me, prefs.clone());
             }
             Nav::back()
         }) as Box<dyn FormSubmit>;

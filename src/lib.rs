@@ -1,3 +1,4 @@
+use chk::profiles::Profile;
 use chk::{App, Assets, ChkTheme, Color, Context, Icons, RootInfo, Theme};
 use include_dir::include_dir;
 use prism::drawable::Drawable;
@@ -24,9 +25,11 @@ impl App for LemonLedger {
     fn roots(&self, ctx: &mut Context, theme: &Theme) -> Vec<RootInfo> {
         let prefs = Prefs::open(ctx);
         let (home, partners) = (HomeScreen::root(prefs.clone()), PartnersScreen::root(prefs));
+        let profile = ProfileScreen::root(Profile::me(ctx));
         vec![
             RootInfo::icon(ctx, theme, Icons::Wallet, "Ledger", home),
             RootInfo::icon(ctx, theme, Icons::Group, "Partners", partners),
+            RootInfo::icon(ctx, theme, Icons::Profile, "Profile", profile),
         ]
     }
 

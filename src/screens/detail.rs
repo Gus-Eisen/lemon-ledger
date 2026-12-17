@@ -7,7 +7,7 @@ use ramp::prism::air::{Instance, Name};
 
 use crate::{Amount, Decision, Entry, EntryId, Ledger, LedgerMessage, Status, Verdict};
 
-use super::{Dates, Labels, LogScreen};
+use super::{Dates, EntriesScreen, Labels, LogScreen};
 
 /// One entry: its fields, each partner's share, its status and the decisions on it.
 pub struct DetailScreen;
@@ -32,6 +32,9 @@ impl DetailScreen {
                     TableItem::new("Logged by", &labels.you(current.signer())),
                     TableItem::new("Logged", &Dates::time_label(current.timestamp())),
                 ]);
+                if !EntriesScreen::synced(&ledger, version.version) {
+                    rows.push(TableItem::new("Sync", "Saved here, not synced yet"));
+                }
                 let actions = Self::actions(&ledger, &state, &entry, me);
                 let shares = state.split_cents(version).into_iter()
                     .map(|(partner, cents)| {
@@ -39,8 +42,7 @@ impl DetailScreen {
                     })
                     .collect::<Vec<_>>();
                 let verdicts = state.verdicts(version.version);
-                let decisions = state.partners().into_iter()
-                    .filter(|partner| *partner != current.signer())
+                let decisions = state.approvers(current).into_iter()
                     .map(|partner| {
                         let decision = match verdicts.get(&partner) {
                             Some(Verdict::Approve) => "Approved".to_string(),
@@ -75,14 +77,14 @@ impl DetailScreen {
         )])
     }
 
-    /// Approve, for a partner who didn't write the current version and hasn't approved it;
-    /// Edit, for any partner, unless it's voided or in conflict.
+    /// Approve, for a partner who must approve the current version (`Ledger::approvers`) and
+    /// hasn't; Edit, for any partner, unless it's voided or in conflict.
     fn actions(ledger: &Instance<Ledger>, state: &Ledger, entry: &Entry, me: Name) -> Vec<ActionItem> {
         let current = entry.current();
         let (id, version) = (entry.id(), current.record().version);
         let open = !matches!(entry.status(), Status::Conflict | Status::Voided);
         let approved = matches!(state.verdicts(version).get(&me), Some(Verdict::Approve));
-        let approvable = open && state.is_partner(me) && current.signer() != me && !approved;
+        let approvable = open && state.approvers(current).contains(&me) && !approved;
         let mut approving = ledger.clone();
         let approve = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
             let decision = Decision { entry: id, version, verdict: Verdict::Approve };

@@ -3,7 +3,7 @@ use ramp::prism::air::Name;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use super::{EntryId, EntryKind, EntryVersion, Ledger, Signed, Verdict};
+use super::{EntryId, EntryKind, EntryVersion, Ledger, Signed};
 
 /// Where an entry stands (spec section 9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,10 +99,10 @@ impl<'a> Entry<'a> {
             && self.counted.is_some_and(|counted| counted.record().version != current)
     }
 
-    /// Pending, and `me` is a partner who isn't its author and hasn't decided on it.
+    /// Pending, and `me` must approve it (`Ledger::approvers`) and hasn't decided on it.
     pub fn waiting_on(&self, ledger: &Ledger, me: Name) -> bool {
         let current = self.current;
-        self.status == Status::Pending && current.signer() != me && ledger.is_partner(me)
+        self.status == Status::Pending && ledger.approvers(current).contains(&me)
             && !ledger.verdicts(current.record().version).contains_key(&me)
     }
 
@@ -125,17 +125,10 @@ impl<'a> Entry<'a> {
         chain
     }
 
-    /// One version on its own: Disputed if any partner's latest decision disputes it,
-    /// Approved once every partner but its author approves, else Pending.
+    /// One version on its own: Disputed if any partner who must approve it disputes it,
+    /// Approved once they all approve, else Pending (`Ledger::decided`).
     fn state(ledger: &Ledger, version: &Signed<EntryVersion>) -> Status {
-        let verdicts = ledger.verdicts(version.record().version);
-        if verdicts.values().any(|verdict| matches!(verdict, Verdict::Dispute { .. })) {
-            return Status::Disputed;
-        }
-        match ledger.approved(version.signer(), &verdicts) {
-            true => Status::Approved,
-            false => Status::Pending,
-        }
+        Ledger::decided(&ledger.approvers(version), &ledger.verdicts(version.record().version))
     }
 }
 
