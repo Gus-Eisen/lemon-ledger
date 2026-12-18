@@ -7,7 +7,7 @@ use chk::{
 use chrono::NaiveDate;
 use ramp::prism::air::{Instance, Name};
 
-use crate::{Change, ChangeId, Ledger, LedgerMessage, Shares, Status, Verdict};
+use crate::{Change, ChangeId, Ledger, LedgerMessage, Receipt, Shares, Status, Verdict};
 
 use super::{CreateScreen, Dates, Labels, Nav, ShareSteps};
 
@@ -207,10 +207,14 @@ impl MembersScreen {
         }
         let id = change.id();
         let mut approving = ledger.clone();
-        let approve = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
+        let approve = Action::custom(move |ctx: &mut Context, _theme: &Theme| {
             approving.send(LedgerMessage::DecideSettings { change: id, verdict: Verdict::Approve });
-            // The pending state already holds this approval: if it was the last one, invite.
-            if approving.pending().is_partner(member) { approving.share(member); }
+            // The pending state already holds this approval: if it was the last one, invite,
+            // with the ledger's receipts.
+            if approving.pending().is_partner(member) {
+                approving.share(member);
+                Receipt::share_all(ctx, approving.id(), member);
+            }
         });
         let mut declining = ledger.clone();
         let decline = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {

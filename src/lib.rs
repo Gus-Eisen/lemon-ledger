@@ -23,6 +23,7 @@ impl prism::Application for LemonLedger {
 
 impl App for LemonLedger {
     fn roots(&self, ctx: &mut Context, theme: &Theme) -> Vec<RootInfo> {
+        Receipt::listen(ctx);
         let prefs = Prefs::open(ctx);
         let (home, partners) = (HomeScreen::root(prefs.clone()), PartnersScreen::root(prefs));
         let profile = ProfileScreen::root(Profile::me(ctx));

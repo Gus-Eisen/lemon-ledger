@@ -5,19 +5,21 @@ use chk::{
 };
 use ramp::prism::air::{Instance, Name};
 
-use crate::{Amount, Decision, Entry, EntryId, Ledger, LedgerMessage, Status, Verdict};
+use crate::{Amount, Decision, Entry, EntryId, Ledger, LedgerMessage, Receipt, Status, Verdict};
 
-use super::{Dates, EntriesScreen, Labels, LogScreen};
+use super::{Dates, EntriesScreen, Labels, LogScreen, ReceiptScreen};
 
-/// One entry: its fields, each partner's share, its status and the decisions on it.
+/// One entry: its fields, each partner's share, its status, the decisions on it and, for an
+/// expense, its receipt.
 pub struct DetailScreen;
 
 impl DetailScreen {
-    /// Rebuilds after every change to the ledger, so it always shows the current version.
+    /// Rebuilds after every change to the ledger, so it always shows the current version, and
+    /// when a receipt arrives.
     pub fn flow(ledger: Instance<Ledger>, id: EntryId) -> Flow {
         Flow::new(vec![Page::watching(
-            (Watch::contract(ledger), Watch::list::<Profile>()),
-            move |ctx: &mut Context, _theme: &Theme, (ledger, _)| {
+            (Watch::contract(ledger), Watch::list::<Profile>(), Watch::list::<Receipt>()),
+            move |ctx: &mut Context, _theme: &Theme, (ledger, _, receipts)| {
                 let state = ledger.pending().clone();
                 let Some(entry) = Entry::find(&state, id) else {
                     let items = vec![Display::instructions("This entry isn't in the ledger.")];
@@ -66,9 +68,13 @@ impl DetailScreen {
                     }
                     _ => None,
                 };
+                // The contract keeps a receipt only on an expense, and only the current one shows.
+                let receipt = version.receipt
+                    .map(|receipt| ReceiptScreen::section(&receipts, ledger.id(), receipt));
                 let items = [
                     notice.map(Display::instructions),
                     Some(Display::table("Entry", rows, (!actions.is_empty()).then_some(actions))),
+                    receipt,
                     (!shares.is_empty()).then(|| Display::table("Shares", shares, None)),
                     Some(Display::table("Approvals", decisions, None)),
                 ].into_iter().flatten().collect();

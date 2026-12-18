@@ -1,16 +1,17 @@
 use chk::{
-    Context, Display, Flow, Form, FormComplete, FormItem, FormSubmit, FormValidState, Icons,
-    NumberVariant, Review, State, Success, TableItem, Theme,
+    Action, Bumper, Context, Display, Flow, Form, FormComplete, FormItem, FormSubmit,
+    FormValidState, Icons, NumberVariant, Offset, Page, PageType, Review, State, Success,
+    TableItem, Theme,
 };
 use chrono::NaiveDate;
 use ramp::prism::air::{Instance, Name};
 
 use crate::{
     Amount, Currency, Entry, EntryId, EntryKind, EntryVersion, Hundredths, Ledger, LedgerMessage,
-    Shares, Split, Status, VersionId,
+    Receipt, Shares, Split, Status, VersionId,
 };
 
-use super::{Dates, Labels, Nav, ShareSteps};
+use super::{Dates, Labels, Nav, ReceiptPick, ReceiptScreen, ShareSteps};
 
 /// Which form Log sale and Log expense show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +22,8 @@ pub enum LogKind {
 
 /// Log sale, Log expense, Log payout and Edit. Each new-entry form comes in two parts,
 /// because chk's form steps are fixed when the form is built and later steps depend on
-/// earlier answers (the custom shares on the split, To on From).
+/// earlier answers (the custom shares on the split, To on From). Log expense has a third for
+/// its receipt.
 pub struct LogScreen;
 
 impl LogScreen {
@@ -75,7 +77,7 @@ impl LogScreen {
             let (ledger, labels) = (ledger.clone(), labels.clone());
             let draft = Draft { ledger, labels, kind, amount, date, split };
             Nav::replace(move |_ctx: &mut Context, theme: &Theme| {
-                Flow::from_form(Self::details(theme, draft.clone()))
+                Self::details(theme, draft.clone())
             })
         }) as Box<dyn FormSubmit>;
         Flow::from_form(Form::flow(theme, items, None, None, submit))
@@ -120,7 +122,9 @@ impl LogScreen {
     /// Edit, on one page filled with the current version: chk's number inputs can't start
     /// with a value, so Amount and Date are text here. Saving adds a new version based on the
     /// current one; saving it unchanged sends nothing. A conflict or a voided entry has no
-    /// Edit, and the payout's linked sale stays as it is.
+    /// Edit. A sale keeps who received it (only the receiver logs a sale), a payout keeps its
+    /// linked sale, and an expense keeps, replaces or removes its receipt: replacing opens the
+    /// Receipt page in place of this one and saves from there.
     pub fn edit(ctx: &mut Context, theme: &Theme, ledger: Instance<Ledger>, id: EntryId) -> Flow {
         let state = ledger.pending().clone();
         let labels = Labels::of_ledger(ctx, &state);
@@ -149,19 +153,16 @@ impl LogScreen {
         ];
         // The options each choice step shows, current first, kept for reading the answers.
         let (people, pairs, splits) = match current.kind {
-            EntryKind::Sale { received_by: who } | EntryKind::Expense { paid_by: who } => {
-                let mut people = match current.kind {
-                    EntryKind::Sale { .. } => vec![who],
-                    _ => partners.clone(),
-                };
-                people.sort_by_key(|person| *person != who);
-                let names = people.iter().map(|person| labels.you(*person)).collect::<Vec<_>>();
-                let title = match current.kind {
-                    EntryKind::Sale { .. } => "Received By",
-                    _ => "Paid By",
-                };
-                let options = names.iter().map(|name| (name.as_str(), "")).collect();
-                items.push(FormItem::enumerator(title, options));
+            EntryKind::Sale { .. } | EntryKind::Expense { .. } => {
+                let mut people = vec![];
+                if let EntryKind::Expense { paid_by } = current.kind {
+                    people = partners.clone();
+                    people.sort_by_key(|person| *person != paid_by);
+                    let names = people.iter().map(|person| labels.you(*person))
+                        .collect::<Vec<_>>();
+                    let options = names.iter().map(|name| (name.as_str(), "")).collect();
+                    items.push(FormItem::enumerator("Paid By", options));
+                }
                 let mut splits = SplitChoice::options().to_vec();
                 splits.sort_by_key(|split| *split != SplitChoice::of(&current.split));
                 let options = splits.iter().map(|split| match split {
@@ -210,20 +211,66 @@ impl LogScreen {
             "Note", current.note.as_deref().unwrap_or(""), None,
             |_ctx: &mut Context, _note: String| FormValidState::Valid,
         ));
+        let receipts = match current.kind {
+            EntryKind::Expense { .. } => {
+                let has = current.receipt.is_some();
+                let receipts = ReceiptChoice::options(has);
+                let options = receipts.iter().map(|choice| (choice.label(has), "")).collect();
+                items.push(FormItem::enumerator("Receipt", options));
+                receipts
+            }
+            _ => &[],
+        };
 
         let title = format!("Edit {}", current.kind.label());
         let theme = theme.clone();
-        let mut sending = ledger.clone();
         let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
-            let read = Self::edited(&current, &partners, states, &people, &pairs, &splits);
-            if let Some(version) = read.filter(|version| Self::changed(&current, version)) {
-                sending.send(LedgerMessage::AddVersion(Box::new(version)));
+            let read = Self::edited(&current, &partners, states, &people, &pairs, &splits, receipts);
+            // chk edit pages discard the submit callback's return value, so each case runs its own.
+            match read {
+                Some((version, ReceiptChoice::Replace)) => {
+                    let pick = ReceiptPick::default();
+                    pick.start(ctx);
+                    let (ledger, current) = (ledger.clone(), current.clone());
+                    Nav::replace(move |_ctx: &mut Context, _theme: &Theme| {
+                        Self::replace_receipt(
+                            ledger.clone(), current.clone(), version.clone(), pick.clone(),
+                        )
+                    }).run(ctx, &theme);
+                }
+                Some((version, _)) => {
+                    if Self::changed(&current, &version) {
+                        ledger.clone().send(LedgerMessage::AddVersion(Box::new(version)));
+                    }
+                    Nav::back().run(ctx, &theme);
+                }
+                None => Nav::back().run(ctx, &theme),
             }
-            // chk edit pages discard the submit callback's return value.
-            Nav::back().run(ctx, &theme);
             FormComplete::None
         }) as Box<dyn FormSubmit>;
         Flow::from_form(Form::page(&title, items, vec![], submit))
+    }
+
+    /// The Receipt page in place of an edit that replaces the receipt. Save attaches the new
+    /// photo, or keeps the current receipt when none was picked, and adds the version as Edit
+    /// does.
+    fn replace_receipt(ledger: Instance<Ledger>, current: EntryVersion, version: EntryVersion, pick: ReceiptPick) -> Flow {
+        let without = match current.receipt {
+            Some(_) => "Saving without a new photo keeps the current receipt.",
+            None => "Saving without a photo leaves the expense without a receipt.",
+        };
+        let picked = pick.clone();
+        let save = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+            let mut version = version.clone();
+            if let Some(photo) = picked.photo() {
+                version.receipt = Some(Receipt::create(ctx, &ledger, photo));
+            }
+            if Self::changed(&current, &version) {
+                ledger.clone().send(LedgerMessage::AddVersion(Box::new(version)));
+            }
+            Nav::back().run(ctx, theme);
+        });
+        Flow::new(vec![ReceiptScreen::step(&pick, without, Bumper::custom("Save", save))])
     }
 
     /// The rows describing `version`: type, amount, date, who, split and note. Entry detail and
@@ -264,10 +311,12 @@ impl LogScreen {
     }
 
     /// Part two of Log sale or Log expense: a share for each partner but the last if the
-    /// split is Custom (the last gets the rest, or pays it on an expense), Note, and Cut sent
-    /// now for a sale this user received, since the receiver signs the payouts (spec 9); then
-    /// Review, with each partner's dollar share, and Success.
-    fn details(theme: &Theme, draft: Draft) -> Form {
+    /// split is Custom (the last gets the rest, or pays it on an expense) and Note. A sale this
+    /// user received asks Cut sent now, since the receiver signs the payouts (spec 9); a sale
+    /// then goes to Review, with each partner's dollar share, and Success. An expense asks
+    /// Receipt and goes on to part three (`receipt`), opening the photo library first when this
+    /// user chose a photo.
+    fn details(theme: &Theme, draft: Draft) -> Flow {
         let (asked, rest) = draft.asked();
         let paying = matches!(draft.kind, EntryKind::Expense { .. });
         let mut items = match rest {
@@ -275,16 +324,36 @@ impl LogScreen {
             None => vec![],
         };
         items.push(Self::note_step());
-        if let EntryKind::Sale { received_by } = draft.kind && received_by == draft.labels.me() {
-            items.push(FormItem::enumerator("Cut Sent Now?", vec![
-                ("Yes, cut sent now", "Also logs a payout to each partner for their share"),
-                ("Not yet", "The cut stays unpaid until a payout is logged"),
-            ]));
+        match draft.kind {
+            EntryKind::Sale { received_by } if received_by == draft.labels.me() => {
+                items.push(FormItem::enumerator("Cut Sent Now?", vec![
+                    ("Yes, cut sent now", "Also logs a payout to each partner for their share"),
+                    ("Not yet", "The cut stays unpaid until a payout is logged"),
+                ]));
+            }
+            EntryKind::Expense { .. } => {
+                items.push(FormItem::enumerator("Receipt", vec![
+                    ("No receipt", ""),
+                    ("Choose a photo", "From your library. Take it with the Camera app first."),
+                ]));
+                let submit = Box::new(move |ctx: &mut Context, states: &Vec<State>| {
+                    let Some(versions) = draft.versions(states) else { return FormComplete::None };
+                    let pick = ReceiptPick::default();
+                    let choose = matches!(states.last(), Some(State::Enumerator(1)));
+                    if choose { pick.start(ctx); }
+                    let draft = draft.clone();
+                    Nav::replace(move |_ctx: &mut Context, _theme: &Theme| {
+                        Self::receipt(draft.clone(), versions.clone(), pick.clone(), choose)
+                    })
+                }) as Box<dyn FormSubmit>;
+                return Flow::from_form(Form::flow(theme, items, None, None, submit));
+            }
+            _ => {}
         }
         let review = {
             let draft = draft.clone();
             move |states: &Vec<State>| match draft.versions(states) {
-                Some(versions) => Self::review(&draft.ledger, &draft.labels, &versions),
+                Some(versions) => Self::review(&draft.ledger, &draft.labels, &versions, None),
                 None => vec![Display::instructions("Go back and check the shares.")],
             }
         };
@@ -313,7 +382,48 @@ impl LogScreen {
         }) as Box<dyn FormSubmit>;
         let review = Some(Review::new("Review", review));
         let success = Some(Success::new(&format!("{label} Logged"), success));
-        Form::flow(theme, items, review, success, submit)
+        Flow::from_form(Form::flow(theme, items, review, success, submit))
+    }
+
+    /// Part three of Log expense: the Receipt page if this user chose a photo, then Review and
+    /// Success. Review follows the receipt as it changes; chk's own Review only rebuilds when
+    /// a form answer changes, so it's a page of its own here. Logging creates and shares the
+    /// receipt first, then logs the expense pointing at it. With no photo ready, the expense is
+    /// logged without one.
+    fn receipt(draft: Draft, versions: Vec<EntryVersion>, pick: ReceiptPick, choose: bool) -> Flow {
+        let mut pages = vec![];
+        if choose {
+            let without = "The expense is logged without a receipt.";
+            pages.push(ReceiptScreen::step(&pick, without, Bumper::Default));
+        }
+        let (picked, logging, mut ledger) = (pick.clone(), versions.clone(), draft.ledger.clone());
+        let log = Action::custom(move |ctx: &mut Context, _theme: &Theme| {
+            let mut versions = logging.clone();
+            if let (Some(entry), Some(photo)) = (versions.first_mut(), picked.photo()) {
+                entry.receipt = Some(Receipt::create(ctx, &ledger, photo));
+            }
+            for version in versions {
+                ledger.send(LedgerMessage::AddVersion(Box::new(version)));
+            }
+        });
+        let amount = draft.amount.label();
+        let review = move |_ctx: &mut Context, _theme: &Theme, pick: ReceiptPick| {
+            let attached = Some(pick.photo().is_some());
+            let items = Self::review(&draft.ledger, &draft.labels, &versions, attached);
+            let bumper = Bumper::custom("Continue", log.clone());
+            PageType::display("Review", items, None, bumper, Offset::Start)
+        };
+        pages.push(Page::watching(pick.clone(), review));
+        let success = move |_states: Vec<State>| {
+            let receipt = match pick.photo() {
+                Some(_) => " with its receipt",
+                None => "",
+            };
+            (Icons::Checkmark, format!("Expense of {amount} logged{receipt}."))
+        };
+        let success = PageType::success("Expense Logged", Box::new(success), None);
+        pages.push(Page::Static(Box::new(success)));
+        Flow::new(pages)
     }
 
     /// Part two of Log payout: To, Linked sale (None first), Note, Review and Success.
@@ -343,7 +453,7 @@ impl LogScreen {
         let review = {
             let draft = draft.clone();
             move |states: &Vec<State>| match draft.version(states) {
-                Some(version) => Self::review(&draft.ledger, &draft.labels, &[version]),
+                Some(version) => Self::review(&draft.ledger, &draft.labels, &[version], None),
                 None => vec![Display::instructions("Go back and check the payout.")],
             }
         };
@@ -367,10 +477,15 @@ impl LogScreen {
         Form::flow(theme, items, review, success, submit)
     }
 
-    /// The entry, each partner's dollar share, and any cut payouts that come with it.
-    fn review(ledger: &Instance<Ledger>, labels: &Labels, versions: &[EntryVersion]) -> Vec<Display> {
+    /// The entry, each partner's dollar share, and any cut payouts that come with it. An
+    /// expense's review also says whether a receipt is `attached`.
+    fn review(ledger: &Instance<Ledger>, labels: &Labels, versions: &[EntryVersion], attached: Option<bool>) -> Vec<Display> {
         let Some(first) = versions.first() else { return vec![] };
         let state = ledger.pending().clone();
+        let mut rows = Self::describe(&state, labels, first);
+        if let Some(attached) = attached {
+            rows.push(TableItem::new("Receipt", if attached { "Attached" } else { "None" }));
+        }
         let shares = state.split_cents(first).into_iter()
             .map(|(partner, cents)| {
                 TableItem::new(&labels.you(partner), &Amount::dollars(u128::from(cents)))
@@ -385,20 +500,28 @@ impl LogScreen {
             })
             .collect::<Vec<_>>();
         [
-            Some(Display::table(first.kind.label(), Self::describe(&state, labels, first), None)),
+            Some(Display::table(first.kind.label(), rows, None)),
             (!shares.is_empty()).then(|| Display::table("Shares", shares, None)),
             (!payouts.is_empty()).then(|| Display::table("Cut sent now", payouts, None)),
             Some(Display::instructions("It counts once every other partner approves it.")),
         ].into_iter().flatten().collect()
     }
 
-    /// The edit page's answers as a new version based on `current`. `people`, `pairs` and
-    /// `splits` are the choice steps' options in the order shown.
+    /// The edit page's answers as a new version based on `current`, with the Receipt choice
+    /// (Keep for a sale or payout). The fields follow the edit page: a payout has From → To, a
+    /// sale has Split and its shares, and an expense also has Paid by and Receipt. `people`,
+    /// `pairs`, `splits` and `receipts` are the choice steps' options in the order shown.
+    /// Replace keeps the current receipt until a new photo is attached.
     fn edited(
         current: &EntryVersion, partners: &[Name], states: &[State], people: &[Name],
-        pairs: &[(Name, Name)], splits: &[SplitChoice],
-    ) -> Option<EntryVersion> {
-        let (amount, date, kind, split, note) = match (current.kind, states) {
+        pairs: &[(Name, Name)], splits: &[SplitChoice], receipts: &[ReceiptChoice],
+    ) -> Option<(EntryVersion, ReceiptChoice)> {
+        let split = |index: usize, shares: &str| match splits.get(index)? {
+            SplitChoice::Default => Some(Split::Default),
+            SplitChoice::Equal => Some(Split::Equal),
+            SplitChoice::Custom => Some(Split::Custom(Shares::parse_list(shares, partners)?)),
+        };
+        let (amount, date, kind, split, note, receipt) = match (current.kind, states) {
             (
                 EntryKind::Payout { settles_sale, .. },
                 [
@@ -407,30 +530,33 @@ impl LogScreen {
                 ],
             ) => {
                 let (from, to) = *pairs.get(*pair)?;
-                (amount, date, EntryKind::Payout { from, to, settles_sale }, Split::Default, note)
+                let kind = EntryKind::Payout { from, to, settles_sale };
+                (amount, date, kind, Split::Default, note, ReceiptChoice::Keep)
             }
             (
-                kind,
+                EntryKind::Sale { received_by },
                 [
-                    State::Text(amount), State::Text(date), State::Enumerator(who),
-                    State::Enumerator(split), State::Text(shares), State::Text(note),
+                    State::Text(amount), State::Text(date), State::Enumerator(index),
+                    State::Text(shares), State::Text(note),
                 ],
             ) => {
-                let who = *people.get(*who)?;
-                let kind = match kind {
-                    EntryKind::Sale { .. } => EntryKind::Sale { received_by: who },
-                    _ => EntryKind::Expense { paid_by: who },
-                };
-                let split = match splits.get(*split)? {
-                    SplitChoice::Default => Split::Default,
-                    SplitChoice::Equal => Split::Equal,
-                    SplitChoice::Custom => Split::Custom(Shares::parse_list(shares, partners)?),
-                };
-                (amount, date, kind, split, note)
+                let kind = EntryKind::Sale { received_by };
+                (amount, date, kind, split(*index, shares)?, note, ReceiptChoice::Keep)
+            }
+            (
+                EntryKind::Expense { .. },
+                [
+                    State::Text(amount), State::Text(date), State::Enumerator(who),
+                    State::Enumerator(index), State::Text(shares), State::Text(note),
+                    State::Enumerator(receipt),
+                ],
+            ) => {
+                let kind = EntryKind::Expense { paid_by: *people.get(*who)? };
+                (amount, date, kind, split(*index, shares)?, note, *receipts.get(*receipt)?)
             }
             _ => return None,
         };
-        Some(EntryVersion {
+        let version = EntryVersion {
             version: VersionId::random(),
             base: Some(current.version),
             kind,
@@ -439,14 +565,19 @@ impl LogScreen {
             note: Self::note(note),
             split,
             void: false,
+            receipt: match receipt {
+                ReceiptChoice::Remove => None,
+                ReceiptChoice::Keep | ReceiptChoice::Replace => current.receipt,
+            },
             ..current.clone()
-        })
+        };
+        Some((version, receipt))
     }
 
     /// Whether `edited` differs from `current` in anything a partner would see.
     fn changed(current: &EntryVersion, edited: &EntryVersion) -> bool {
-        (current.kind, current.amount, current.date, &current.note, &current.split)
-            != (edited.kind, edited.amount, edited.date, &edited.note, &edited.split)
+        (current.kind, current.amount, current.date, &current.note, &current.split, current.receipt)
+            != (edited.kind, edited.amount, edited.date, &edited.note, &edited.split, edited.receipt)
     }
 
     fn amount_step() -> FormItem {
@@ -495,6 +626,36 @@ impl SplitChoice {
     }
 }
 
+/// Edit expense's Receipt choices. UI-only: the stored version holds the receipt's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiptChoice {
+    /// The current receipt, or none if there isn't one.
+    Keep,
+    /// A new photo, picked after Save.
+    Replace,
+    Remove,
+}
+
+impl ReceiptChoice {
+    /// Keep first, so leaving the step alone changes nothing. Remove only when there's a receipt.
+    fn options(has: bool) -> &'static [ReceiptChoice] {
+        match has {
+            true => &[ReceiptChoice::Keep, ReceiptChoice::Replace, ReceiptChoice::Remove],
+            false => &[ReceiptChoice::Keep, ReceiptChoice::Replace],
+        }
+    }
+
+    fn label(self, has: bool) -> &'static str {
+        match (self, has) {
+            (ReceiptChoice::Keep, true) => "Keep the receipt",
+            (ReceiptChoice::Keep, false) => "No receipt",
+            (ReceiptChoice::Replace, true) => "Replace with a new photo",
+            (ReceiptChoice::Replace, false) => "Add a photo",
+            (ReceiptChoice::Remove, _) => "Remove the receipt",
+        }
+    }
+}
+
 /// What part one of Log sale or Log expense collected.
 #[derive(Debug, Clone)]
 struct Draft {
@@ -518,9 +679,10 @@ impl Draft {
         }
     }
 
-    /// The entry from part two's `states` (any custom shares, the note, and Cut sent now when
-    /// part two asks it), followed by a payout from the receiver to every other partner with a share
-    /// when Cut sent now is on. Each call makes new ids; only the submitted ones are stored.
+    /// The entry from part two's `states` (any custom shares, the note, then Cut sent now or
+    /// Receipt when part two asks it), followed by a payout from the receiver to every other
+    /// partner with a share when Cut sent now is on. The receipt is attached later, in part
+    /// three. Each call makes new ids; only the submitted ones are stored.
     fn versions(&self, states: &[State]) -> Option<Vec<EntryVersion>> {
         let (asked, rest) = self.asked();
         let split = match (self.split, rest) {
@@ -530,9 +692,12 @@ impl Draft {
             (SplitChoice::Equal, _) => Split::Equal,
             _ => Split::Default,
         };
-        let (note, cut) = match states.get(asked.len()..)? {
-            [State::Text(note)] => (note, false),
-            [State::Text(note), State::Enumerator(cut)] => (note, *cut == 0),
+        let (note, cut) = match (self.kind, states.get(asked.len()..)?) {
+            (EntryKind::Sale { .. }, [State::Text(note), State::Enumerator(cut)]) => {
+                (note, *cut == 0)
+            }
+            (EntryKind::Expense { .. }, [State::Text(note), State::Enumerator(_)])
+            | (_, [State::Text(note)]) => (note, false),
             _ => return None,
         };
         let entry = EntryVersion {

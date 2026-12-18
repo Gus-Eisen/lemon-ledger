@@ -5,7 +5,7 @@ use chk::{
 };
 use ramp::prism::air::{Instance, Name};
 
-use crate::{Ledger, LedgerMessage, Prefs, Shares, Status};
+use crate::{Ledger, LedgerMessage, Prefs, Receipt, Shares, Status};
 
 use super::{Dates, Labels, MembersScreen, Nav};
 
@@ -100,10 +100,12 @@ impl PartnersScreen {
                 });
                 let mut actions = vec![ActionItem::new(rename, "Set display name", Icons::Edit)];
                 // Sharing again is harmless: AIR ignores an instance the receiver already holds.
+                // The receipts are separate instances, so they're shared too.
                 if !state.joined(member) && member != me && state.is_partner(me) {
                     let inviting = ledger.clone();
-                    let invite = Action::custom(move |_ctx: &mut Context, _theme: &Theme| {
+                    let invite = Action::custom(move |ctx: &mut Context, _theme: &Theme| {
                         inviting.share(member);
+                        Receipt::share_all(ctx, inviting.id(), member);
                     });
                     actions.push(ActionItem::new_with_active(
                         invite, "Invite partner", "Invitation sent", Icons::Send,

@@ -32,6 +32,8 @@ mod partners;
 pub use partners::PartnersScreen;
 mod profile;
 pub use profile::ProfileScreen;
+mod receipt;
+pub use receipt::{ReceiptPick, ReceiptScreen};
 
 /// The names to show for people, read once per page build: review and success pages get no
 /// `Context` to look them up.
@@ -185,6 +187,15 @@ impl Dates {
 pub struct ShareSteps;
 
 impl ShareSteps {
+    /// A partner's step title, "<name> (%)". chk draws a step's title on one line, so a long
+    /// name is cut to 14 characters and "…" to fit an iPhone's width: at most 19 characters.
+    fn partner_title(name: &str) -> String {
+        match name.chars().count() > 15 {
+            true => format!("{}… (%)", name.chars().take(14).collect::<String>()),
+            false => format!("{name} (%)"),
+        }
+    }
+
     /// chk only shows each validator its own step, so the steps share their answers here to
     /// say what's left for `rest`: "Partner A gets 20%." or, when `paying` (an expense's
     /// shares), "Partner A pays 20%.".
@@ -199,7 +210,7 @@ impl ShareSteps {
         asked.iter().enumerate().map(|(index, name)| {
             let title = match *name == labels.me() {
                 true => "Your Share (%)".to_string(),
-                false => format!("{}'s Share (%)", labels.name(*name)),
+                false => Self::partner_title(&labels.name(*name)),
             };
             let (answers, rest) = (answers.clone(), rest.clone());
             let check = move |_ctx: &mut Context, input: String| {

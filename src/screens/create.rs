@@ -77,7 +77,7 @@ impl CreateScreen {
         let receivers = people.iter().map(|person| labels.you(*person)).collect::<Vec<_>>();
         let mut items = ShareSteps::items(&labels, &others, me, false);
         items.push(FormItem::enumerator(
-            "Who Usually Receives Sales?",
+            "Usual Receiver",
             receivers.iter().map(|receiver| (receiver.as_str(), "")).collect(),
         ));
 

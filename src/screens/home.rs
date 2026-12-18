@@ -5,7 +5,11 @@ use chk::{
 };
 use ramp::prism::air::Instance;
 
-use crate::{Amount, Balances, Entry, Ledger, Prefs, Status};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use crate::{Amount, Balances, Entry, Ledger, Prefs, Receipt, Status};
 
 use super::{
     ApprovalsScreen, CreateScreen, EntriesScreen, Filter, JoinScreen, Labels, LogKind, LogScreen,
@@ -16,15 +20,24 @@ use super::{
 pub struct HomeScreen;
 
 impl HomeScreen {
-    /// Rebuilds when any ledger changes or arrives, when the pick changes, and when a profile
-    /// is added (names may change).
+    /// Rebuilds when any ledger changes or arrives, when the pick changes, when a profile is
+    /// added (names may change), and when a receipt arrives. It also catches up on receipt
+    /// shares for the ledger shown (`Receipt::resend`), once per receipt each launch.
     pub fn root(prefs: Instance<Prefs>) -> Root {
-        let watch = (Watch::list::<Ledger>(), Watch::contract(prefs), Watch::list::<Profile>());
+        let watch = (
+            Watch::list::<Ledger>(), Watch::contract(prefs), Watch::list::<Profile>(),
+            Watch::list::<Receipt>(),
+        );
+        let resent = Rc::new(RefCell::new(BTreeSet::new()));
         Root::custom(Page::watching(
             watch,
-            |ctx: &mut Context, theme: &Theme, (ledgers, prefs, _)| {
-                match prefs.pending().pick(ctx.air.me(), &ledgers) {
-                    Some(ledger) => Self::home(ctx, theme, ledger, &ledgers, prefs.clone()),
+            move |ctx: &mut Context, theme: &Theme, (ledgers, prefs, _, receipts)| {
+                let me = ctx.air.me();
+                match prefs.pending().pick(me, &ledgers) {
+                    Some(ledger) => {
+                        Receipt::resend(&ledger, &receipts, me, &mut resent.borrow_mut());
+                        Self::home(ctx, theme, ledger, &ledgers, prefs.clone())
+                    }
                     None => Self::empty(ctx, &ledgers, prefs.clone()),
                 }
             },

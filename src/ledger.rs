@@ -8,6 +8,8 @@ mod contract;
 pub use contract::*;
 mod prefs;
 pub use prefs::*;
+mod receipt;
+pub use receipt::*;
 mod split;
 pub use split::*;
 
@@ -108,7 +110,7 @@ pub struct EntryVersion {
     /// Ignored for payouts.
     pub split: Split,
     pub void: bool,
-    /// Always `None` until receipts arrive in step 3.
+    /// The `Instance::id` of the expense's `Receipt`. The contract drops it on a sale or payout.
     pub receipt: Option<Id>,
 }
 

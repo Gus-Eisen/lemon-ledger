@@ -346,7 +346,11 @@ impl Contract for Ledger {
                 if !self.accepts_version(&version) { return; }
                 let note = version.note.as_deref().map(str::trim).filter(|note| !note.is_empty())
                     .map(str::to_string);
-                self.versions.push(Self::signed(EntryVersion { note, ..*version }, &metadata));
+                // Only an expense carries a receipt; on anything else the reference is dropped.
+                let receipt = version.receipt
+                    .filter(|_| matches!(version.kind, EntryKind::Expense { .. }));
+                let version = EntryVersion { note, receipt, ..*version };
+                self.versions.push(Self::signed(version, &metadata));
             }
             LedgerMessage::Decide(decision) => {
                 if !self.accepts_decision(&decision, signer) { return; }
